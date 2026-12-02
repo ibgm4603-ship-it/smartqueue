@@ -1,0 +1,155 @@
+{% extends "base.html" %}
+{% block title %}SmartQueue - Patient Portal{% endblock %}
+
+{% block content %}
+<div class="row g-4">
+    <div class="col-lg-5">
+        <div class="card p-4">
+            <h4 class="mb-3 text-primary">Get Queue Ticket / Appointment</h4>
+            <form method="POST" action="/book">
+                <div class="mb-3">
+                    <label class="form-label fw-semibold">Patient Full Name</label>
+                    <input type="text" name="patient_name" class="form-control" placeholder="Enter patient name" required>
+                </div>
+                <div class="mb-3">
+                    <label class="form-label fw-semibold">Phone Number (Optional)</label>
+                    <input type="text" name="phone_number" class="form-control" placeholder="e.g. 0911...">
+                </div>
+                <div class="mb-3">
+                    <label class="form-label fw-semibold">Department</label>
+                    <select name="department_id" class="form-select">
+                        {% for d in departments %}
+                        <option value="{{ d.id }}">{{ d.code }} - {{ d.name }} (~{{ d.avg_service_mins }}m)</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div class="mb-3">
+                    <label class="form-label fw-semibold">Visit Type</label>
+                    <select name="visit_type" id="visitTypeSelect" class="form-select" onchange="toggleApptFields()">
+                        <option value="walk_in">Walk-in Queue</option>
+                        <option value="appointment">Scheduled Appointment</option>
+                    </select>
+                </div>
+                <div id="apptFields" class="row g-2 mb-3 d-none">
+                    <div class="col-6">
+                        <label class="form-label fw-semibold">Appointment Date</label>
+                        <input type="date" name="appointment_date" class="form-control">
+                    </div>
+                    <div class="col-6">
+                        <label class="form-label fw-semibold">Appointment Time</label>
+                        <input type="time" name="appointment_time" class="form-control">
+                    </div>
+                </div>
+                <button type="submit" class="btn btn-primary w-100 py-2 fw-semibold">Generate Ticket & QR</button>
+            </form>
+        </div>
+
+        {% if created %}
+        <div class="card p-4 mt-4 border border-success">
+            <span class="badge bg-success mb-2 w-auto align-self-start">Ticket Generated</span>
+            <h4 class="mb-1">{{ created.ticket_code }}</h4>
+            <p class="text-muted mb-2">{{ created.patient_name }} — {{ created.dept_name }} ({{ created.visit_type }})</p>
+            {% if created.appointment_date or created.appointment_time %}
+            <div class="small text-primary mb-2">
+                <strong>Appointment:</strong> {{ created.appointment_date or '' }} {{ created.appointment_time or '' }}
+            </div>
+            {% endif %}
+            <div class="small mb-3">
+                <strong>People Ahead:</strong> {{ created.people_ahead }} |
+                <strong>Est. Wait:</strong> {{ created.est_wait }} mins
+            </div>
+            <div class="text-center bg-light p-3 rounded">
+                <img src="{{ url_for('static', filename='qrcodes/' + created.qr_filename) }}" alt="QR Code" width="150">
+            </div>
+        </div>
+        {% endif %}
+    </div>
+
+    <div class="col-lg-7">
+        <div class="card p-4 mb-4">
+            <h5 class="mb-3">Track / Lookup Ticket Status</h5>
+            <form method="GET" action="/" class="d-flex gap-2">
+                <input type="text" name="lookup_code" value="{{ lookup_code or '' }}" class="form-control" placeholder="Enter Ticket Code (e.g. OPD-101)">
+                <button type="submit" class="btn btn-outline-primary px-4">Check</button>
+                {% if lookup_code %}
+                <a href="/" class="btn btn-outline-secondary">Clear</a>
+                {% endif %}
+            </form>
+
+            {% if lookup_code %}
+                {% if found_ticket %}
+                <div class="alert alert-info mt-3 mb-0">
+                    <div><strong>Ticket:</strong> {{ found_ticket.ticket_code }} — <strong>{{ found_ticket.patient_name }}</strong></div>
+                    <div><strong>Department:</strong> {{ found_ticket.dept_name }} | <strong>Status:</strong> <span class="badge bg-dark">{{ found_ticket.status }}</span></div>
+                    <div><strong>People Ahead:</strong> {{ found_ticket.people_ahead }} | <strong>Est. Wait:</strong> {{ found_ticket.est_wait }} mins</div>
+                    {% if found_ticket.visit_type == 'appointment' %}
+                    <div class="small mt-1"><strong>Appointment:</strong> {{ found_ticket.appointment_date }} {{ found_ticket.appointment_time }}</div>
+                    {% endif %}
+                </div>
+                {% else %}
+                <div class="alert alert-warning mt-3 mb-0">
+                    No ticket found with code <strong>{{ lookup_code }}</strong>.
+                </div>
+                {% endif %}
+            {% endif %}
+        </div>
+
+        <div class="card p-4">
+            <h4 class="mb-3">Live Queue Board</h4>
+            <div class="table-responsive">
+                <table class="table table-hover align-middle">
+                    <thead class="table-light">
+                        <tr>
+                            <th>Ticket</th>
+                            <th>Patient</th>
+                            <th>Dept</th>
+                            <th>Type / Schedule</th>
+                            <th>Status</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for t in tickets %}
+                        <tr>
+                            <td><strong>{{ t.ticket_code }}</strong></td>
+                            <td>{{ t.patient_name }}</td>
+                            <td><span class="badge bg-secondary">{{ t.dept_code }}</span></td>
+                            <td>
+                                <span class="badge bg-light text-dark border">{{ t.visit_type }}</span>
+                                {% if t.appointment_date %}
+                                <div class="small text-muted">{{ t.appointment_date }} {{ t.appointment_time or '' }}</div>
+                                {% endif %}
+                            </td>
+                            <td>
+                                {% if t.status == 'serving' %}
+                                    <span class="badge bg-success">Serving</span>
+                                {% elif t.status == 'completed' %}
+                                    <span class="badge bg-dark">Completed</span>
+                                {% else %}
+                                    <span class="badge bg-warning text-dark">Waiting</span>
+                                {% endif %}
+                            </td>
+                        </tr>
+                        {% else %}
+                        <tr>
+                            <td colspan="5" class="text-center text-muted py-4">No tickets in queue yet.</td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+</div>
+
+<script>
+function toggleApptFields() {
+    const type = document.getElementById("visitTypeSelect").value;
+    const fields = document.getElementById("apptFields");
+    if (type === "appointment") {
+        fields.classList.remove("d-none");
+    } else {
+        fields.classList.add("d-none");
+    }
+}
+</script>
+{% endblock %}

@@ -1,65 +1,155 @@
-{% extends "base.html" %}
-{% block title %}SmartQueue - Staff Dashboard{% endblock %}
+# -------------------- STAFF DASHBOARD --------------------
+@app.route("/staff", methods=["GET", "POST"])
+def staff_dashboard():
+    if "user_id" not in session:
+        return redirect("/login")
 
-{% block content %}
-<div class="d-flex flex-wrap justify-content-between align-items-center mb-4 gap-2">
-    <div>
-        <h3 class="mb-0">Staff Queue Dashboard</h3>
-        <small class="text-muted">Call waiting patients and complete consultations</small>
-    </div>
-    <form method="GET" action="/staff" class="d-flex align-items-center gap-2">
-        <label class="form-label mb-0 fw-semibold">Department:</label>
-        <select name="dept_id" class="form-select w-auto" onchange="this.form.submit()">
-            {% for d in departments %}
-            <option value="{{ d.id }}" {% if d.id == selected_dept_id %}selected{% endif %}>
-                {{ d.code }} - {{ d.name }}
-            </option>
-            {% endfor %}
-        </select>
-    </form>
-</div>
+    conn = get_db()
+    cursor = conn.cursor(dictionary=True)
 
-<div class="row g-4">
-    <div class="col-md-5">
-        <div class="card p-4">
-            <h5 class="text-muted mb-3">Now Serving</h5>
-            {% if serving %}
-                <div class="p-3 bg-success bg-opacity-10 border border-success rounded mb-3">
-                    <h2 class="text-success mb-1">{{ serving.ticket_code }}</h2>
-                    <div class="fs-5 fw-semibold">{{ serving.patient_name }}</div>
-                    <span class="badge bg-success mt-2">{{ serving.status }}</span>
-                </div>
-                <form method="POST" action="/staff/complete/{{ serving.id }}" class="mb-2">
-                    <button type="submit" class="btn btn-success w-100">Mark Completed</button>
-                </form>
-            {% else %}
-                <div class="p-3 bg-light rounded text-muted mb-3">
-                    No patient currently being served.
-                </div>
-            {% endif %}
+    cursor.execute("SELECT * FROM departments ORDER BY id ASC")
+    departments = cursor.fetchall()
 
-            <form method="POST" action="/staff/call-next/{{ selected_dept_id }}">
-                <button type="submit" class="btn btn-primary w-100">Call Next Waiting Patient</button>
-            </form>
-        </div>
-    </div>
+    selected_dept_id = (
+        request.args.get("dept_id", type=int)
+        or request.args.get("department_id", type=int)
+    )
+    if not selected_dept_id and departments:
+        selected_dept_id = departments[0]["id"]
 
-    <div class="col-md-7">
-        <div class="card p-4">
-            <h5 class="mb-3">Waiting Queue ({{ waiting_list|length }})</h5>
-            <ul class="list-group list-group-flush">
-                {% for w in waiting_list %}
-                <li class="list-group-item d-flex justify-content-between align-items-center">
-                    <div>
-                        <strong>{{ w.ticket_code }}</strong> — {{ w.patient_name }}
-                    </div>
-                    <span class="badge bg-warning text-dark">{{ w.status }}</span>
-                </li>
-                {% else %}
-                <li class="list-group-item text-muted">No waiting patients in this department.</li>
-                {% endfor %}
-            </ul>
-        </div>
-    </div>
-</div>
-{% endblock %}
+    if request.method == "POST":
+        action = request.form.get("action")
+        selected_dept_id = int(
+            request.form.get("dept_id")
+            or request.form.get("department_id")
+            or selected_dept_id
+            or 1
+        )
+
+        if action == "call_next":
+            cursor.execute(
+                """
+                UPDATE queue_tickets
+                SET status = 'completed'
+                WHERE department_id = %s AND LOWER(status) = 'serving'
+                """,
+                (selected_dept_id,),
+            )
+            cursor.execute(
+                """
+                SELECT id FROM queue_tickets
+                WHERE department_id = %s AND LOWER(status) = 'waiting'
+                ORDER BY id ASC LIMIT 1
+                """,
+                (selected_dept_id,),
+            )
+            next_ticket = cursor.fetchone()
+            if next_ticket:
+                cursor.execute(
+                    "UPDATE queue_tickets SET status = 'serving' WHERE id = %s",
+                    (next_ticket["id"],),
+                )
+            conn.commit()
+
+        elif action == "complete_ticket":
+            ticket_id = request.form.get("ticket_id")
+            if ticket_id:
+                cursor.execute(
+                    "UPDATE queue_tickets SET status = 'completed' WHERE id = %s",
+                    (ticket_id,),
+                )
+                conn.commit()
+
+    cursor.execute(
+        """
+        SELECT * FROM queue_tickets
+        WHERE department_id = %s AND LOWER(status) = 'serving'
+        ORDER BY id ASC LIMIT 1
+        """,
+        (selected_dept_id,),
+    )
+    serving = cursor.fetchone()
+
+    cursor.execute(
+        """
+        SELECT * FROM queue_tickets
+        WHERE department_id = %s AND LOWER(status) = 'waiting'
+        ORDER BY id ASC
+        """,
+        (selected_dept_id,),
+    )
+    waiting_list = cursor.fetchall()
+
+    cursor.close()
+    conn.close()
+
+    return render_template(
+        "staff.html",
+        departments=departments,
+        selected_dept_id=selected_dept_id,
+        serving=serving,
+        currently_serving=serving,
+        waiting_list=waiting_list,
+    )
+
+
+@app.route("/staff/call-next/<int:dept_id>", methods=["POST"])
+def staff_call_next(dept_id):
+    if "user_id" not in session:
+        return redirect("/login")
+
+    conn = get_db()
+    cursor = conn.cursor(dictionary=True)
+
+    cursor.execute(
+        """
+        UPDATE queue_tickets
+        SET status = 'completed'
+        WHERE department_id = %s AND LOWER(status) = 'serving'
+        """,
+        (dept_id,),
+    )
+    cursor.execute(
+        """
+        SELECT id FROM queue_tickets
+        WHERE department_id = %s AND LOWER(status) = 'waiting'
+        ORDER BY id ASC LIMIT 1
+        """,
+        (dept_id,),
+    )
+    next_ticket = cursor.fetchone()
+    if next_ticket:
+        cursor.execute(
+            "UPDATE queue_tickets SET status = 'serving' WHERE id = %s",
+            (next_ticket["id"],),
+        )
+
+    conn.commit()
+    cursor.close()
+    conn.close()
+    return redirect(f"/staff?dept_id={dept_id}")
+
+
+@app.route("/staff/complete/<int:ticket_id>", methods=["POST"])
+def staff_complete_ticket(ticket_id):
+    if "user_id" not in session:
+        return redirect("/login")
+
+    conn = get_db()
+    cursor = conn.cursor(dictionary=True)
+
+    cursor.execute("SELECT department_id FROM queue_tickets WHERE id = %s", (ticket_id,))
+    row = cursor.fetchone()
+    dept_id = row["department_id"] if row else None
+
+    cursor.execute(
+        "UPDATE queue_tickets SET status = 'completed' WHERE id = %s",
+        (ticket_id,),
+    )
+    conn.commit()
+    cursor.close()
+    conn.close()
+
+    if dept_id:
+        return redirect(f"/staff?dept_id={dept_id}")
+    return redirect("/staff")

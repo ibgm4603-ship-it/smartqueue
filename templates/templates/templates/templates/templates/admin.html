@@ -1,0 +1,100 @@
+{% extends "base.html" %}
+{% block title %}SmartQueue - Admin Dashboard{% endblock %}
+
+{% block content %}
+<div class="mb-4">
+    <h3 class="mb-0">Administrator Dashboard</h3>
+    <small class="text-muted">Queue overview, department management, and service settings</small>
+</div>
+
+<div class="row g-3 mb-4">
+    <div class="col-sm-6 col-lg-3">
+        <div class="card p-3 stat-card">
+            <small class="text-muted">Total Tickets</small>
+            <h3 class="mb-0 mt-1">{{ stats.total }}</h3>
+        </div>
+    </div>
+    <div class="col-sm-6 col-lg-3">
+        <div class="card p-3 stat-card" style="border-left-color: #ffc107;">
+            <small class="text-muted">Waiting</small>
+            <h3 class="mb-0 mt-1 text-warning">{{ stats.waiting }}</h3>
+        </div>
+    </div>
+    <div class="col-sm-6 col-lg-3">
+        <div class="card p-3 stat-card" style="border-left-color: #198754;">
+            <small class="text-muted">Currently Serving</small>
+            <h3 class="mb-0 mt-1 text-success">{{ stats.serving }}</h3>
+        </div>
+    </div>
+    <div class="col-sm-6 col-lg-3">
+        <div class="card p-3 stat-card" style="border-left-color: #212529;">
+            <small class="text-muted">Completed</small>
+            <h3 class="mb-0 mt-1">{{ stats.completed }}</h3>
+        </div>
+    </div>
+</div>
+
+<div class="row g-4">
+    <div class="col-lg-4">
+        <div class="card p-4">
+            <h5 class="mb-3">Add New Department</h5>
+            <form method="POST" action="/admin/add-dept">
+                <div class="mb-3">
+                    <label class="form-label fw-semibold">Department Name</label>
+                    <input type="text" name="name" class="form-control" placeholder="e.g. X-Ray Unit" required>
+                </div>
+                <div class="mb-3">
+                    <label class="form-label fw-semibold">Short Code</label>
+                    <input type="text" name="code" class="form-control" placeholder="e.g. XRY" maxlength="10" required>
+                </div>
+                <div class="mb-3">
+                    <label class="form-label fw-semibold">Avg Service Time (mins)</label>
+                    <input type="number" name="avg_service_mins" class="form-control" value="10" min="1" required>
+                </div>
+                <button type="submit" class="btn btn-dark w-100">Add Department</button>
+            </form>
+        </div>
+    </div>
+
+    <div class="col-lg-8">
+        <div class="card p-4">
+            <h5 class="mb-3">Manage Departments</h5>
+            <div class="table-responsive">
+                <table class="table table-hover align-middle">
+                    <thead class="table-light">
+                        <tr>
+                            <th>Code</th>
+                            <th>Department</th>
+                            <th>Avg Mins</th>
+                            <th>Status</th>
+                            <th>Action</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for d in departments %}
+                        <tr>
+                            <td><span class="badge bg-primary">{{ d.code }}</span></td>
+                            <td class="fw-semibold">{{ d.name }}</td>
+                            <form method="POST" action="/admin/update-dept/{{ d.id }}">
+                                <td>
+                                    <input type="number" name="avg_service_mins" value="{{ d.avg_service_mins }}" min="1" class="form-control form-control-sm" style="width: 75px;">
+                                </td>
+                                <td>
+                                    <select name="is_open" class="form-select form-select-sm" style="width: 95px;">
+                                        <option value="1" {% if d.is_open %}selected{% endif %}>Open</option>
+                                        <option value="0" {% if not d.is_open %}selected{% endif %}>Closed</option>
+                                    </select>
+                                </td>
+                                <td>
+                                    <button type="submit" class="btn btn-sm btn-outline-primary">Save</button>
+                                </td>
+                            </form>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}

@@ -1,4 +1,5 @@
 import os
+import sqlite3
 import mysql.connector
 import qrcode
 from flask import Flask, flash, redirect, render_template, request, session
@@ -21,8 +22,93 @@ DB_CONFIG = {
 }
 
 
+def use_sqlite():
+    # Use SQLite on Render unless external DB_HOST is explicitly provided
+    if os.environ.get("USE_SQLITE", "").lower() in ("1", "true", "yes"):
+        return True
+    if os.environ.get("DB_HOST"):
+        return False
+    return bool(os.environ.get("RENDER"))
+
+
+def get_sqlite_path():
+    # /tmp is writable on Render free instances
+    if os.environ.get("RENDER"):
+        return "/tmp/smartqueue.db"
+    return "smartqueue.db"
+
+
+class DBConnectionWrapper:
+    def __init__(self, raw_conn, is_sqlite):
+        self.raw_conn = raw_conn
+        self.is_sqlite = is_sqlite
+
+    def cursor(self, dictionary=True):
+        if self.is_sqlite:
+            self.raw_conn.row_factory = sqlite3.Row
+            return DBCursorWrapper(self.raw_conn.cursor(), is_sqlite=True)
+        return self.raw_conn.cursor(dictionary=dictionary)
+
+    def commit(self):
+        self.raw_conn.commit()
+
+    def close(self):
+        self.raw_conn.close()
+
+
+class DBCursorWrapper:
+    def __init__(self, raw_cursor, is_sqlite):
+        self.raw_cursor = raw_cursor
+        self.is_sqlite = is_sqlite
+
+    def _adapt_sql(self, sql):
+        if not self.is_sqlite:
+            return sql
+        adapted = sql.replace("%s", "?")
+        adapted = adapted.replace("INT AUTO_INCREMENT PRIMARY KEY", "INTEGER PRIMARY KEY AUTOINCREMENT")
+        adapted = adapted.replace("TIMESTAMP DEFAULT CURRENT_TIMESTAMP", "TEXT DEFAULT CURRENT_TIMESTAMP")
+        adapted = adapted.replace("ENUM('admin', 'staff') NOT NULL DEFAULT 'staff'", "TEXT NOT NULL DEFAULT 'staff'")
+        adapted = adapted.replace("LOWER(status)", "LOWER(status)")
+        return adapted
+
+    def execute(self, sql, params=None):
+        adapted_sql = self._adapt_sql(sql)
+        if params is not None:
+            return self.raw_cursor.execute(adapted_sql, params)
+        return self.raw_cursor.execute(adapted_sql)
+
+    def executemany(self, sql, seq_of_params):
+        adapted_sql = self._adapt_sql(sql)
+        return self.raw_cursor.executemany(adapted_sql, seq_of_params)
+
+    def fetchone(self):
+        row = self.raw_cursor.fetchone()
+        if row is None:
+            return None
+        if self.is_sqlite and isinstance(row, sqlite3.Row):
+            return dict(row)
+        return row
+
+    def fetchall(self):
+        rows = self.raw_cursor.fetchall()
+        if self.is_sqlite:
+            return [dict(r) if isinstance(r, sqlite3.Row) else r for r in rows]
+        return rows
+
+    @property
+    def lastrowid(self):
+        return self.raw_cursor.lastrowid
+
+    def close(self):
+        self.raw_cursor.close()
+
+
 def get_db():
-    return mysql.connector.connect(**DB_CONFIG)
+    if use_sqlite():
+        conn = sqlite3.connect(get_sqlite_path(), check_same_thread=False)
+        return DBConnectionWrapper(conn, is_sqlite=True)
+    conn = mysql.connector.connect(**DB_CONFIG)
+    return DBConnectionWrapper(conn, is_sqlite=False)
 
 
 def get_dept_avg_mins(dept_row):
@@ -48,6 +134,32 @@ def ensure_database_schema():
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS departments (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            name VARCHAR(100) NOT NULL,
+            code VARCHAR(20) NOT NULL,
+            avg_service_minutes INT NOT NULL DEFAULT 10,
+            is_open INT NOT NULL DEFAULT 1
+        )
+    """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS queue_tickets (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            ticket_code VARCHAR(30) NOT NULL,
+            patient_name VARCHAR(120) NOT NULL,
+            phone VARCHAR(30) NULL,
+            department_id INT NOT NULL,
+            booking_type VARCHAR(30) NOT NULL DEFAULT 'walk_in',
+            appointment_date VARCHAR(30) NULL,
+            time_slot VARCHAR(30) NULL,
+            status VARCHAR(30) NOT NULL DEFAULT 'waiting',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+
     cursor.execute("SELECT COUNT(*) AS cnt FROM users")
     if cursor.fetchone()["cnt"] == 0:
         users = [
@@ -59,20 +171,39 @@ def ensure_database_schema():
             users,
         )
 
-    required_columns = {
-        "phone": "VARCHAR(30) NULL AFTER patient_name",
-        "booking_type": "VARCHAR(30) NOT NULL DEFAULT 'walk_in'",
-        "appointment_date": "DATE NULL",
-        "time_slot": "VARCHAR(30) NULL",
-    }
-    for col_name, col_def in required_columns.items():
-        cursor.execute(f"SHOW COLUMNS FROM queue_tickets LIKE '{col_name}'")
-        if not cursor.fetchone():
-            cursor.execute(f"ALTER TABLE queue_tickets ADD COLUMN {col_name} {col_def}")
+    cursor.execute("SELECT COUNT(*) AS cnt FROM departments")
+    if cursor.fetchone()["cnt"] == 0:
+        departments = [
+            ("General OPD", "OPD", 10, 1),
+            ("Laboratory", "LAB", 15, 1),
+            ("Pharmacy", "PHR", 8, 1),
+        ]
+        cursor.executemany(
+            "INSERT INTO departments (name, code, avg_service_minutes, is_open) VALUES (%s, %s, %s, %s)",
+            departments,
+        )
+
+    if not use_sqlite():
+        required_columns = {
+            "phone": "VARCHAR(30) NULL AFTER patient_name",
+            "booking_type": "VARCHAR(30) NOT NULL DEFAULT 'walk_in'",
+            "appointment_date": "DATE NULL",
+            "time_slot": "VARCHAR(30) NULL",
+        }
+        for col_name, col_def in required_columns.items():
+            cursor.execute(f"SHOW COLUMNS FROM queue_tickets LIKE '{col_name}'")
+            if not cursor.fetchone():
+                cursor.execute(f"ALTER TABLE queue_tickets ADD COLUMN {col_name} {col_def}")
 
     conn.commit()
     cursor.close()
     conn.close()
+
+
+try:
+    ensure_database_schema()
+except Exception as e:
+    print(f"Schema init warning: {e}")
 
 
 def save_qr_image(data_text, filename):
@@ -127,7 +258,7 @@ def index():
     conn = get_db()
     cursor = conn.cursor(dictionary=True)
 
-    cursor.execute("SELECT * FROM departments WHERE is_open = TRUE ORDER BY id ASC")
+    cursor.execute("SELECT * FROM departments WHERE is_open = 1 ORDER BY id ASC")
     raw_departments = cursor.fetchall()
     departments = []
     for d in raw_departments:
@@ -284,7 +415,7 @@ def display():
     conn = get_db()
     cursor = conn.cursor(dictionary=True)
 
-    cursor.execute("SELECT * FROM departments WHERE is_open = TRUE ORDER BY id ASC")
+    cursor.execute("SELECT * FROM departments WHERE is_open = 1 ORDER BY id ASC")
     departments = cursor.fetchall()
 
     board = []

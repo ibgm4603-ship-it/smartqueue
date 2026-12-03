@@ -1,7 +1,7 @@
 import os
 import sqlite3
 from datetime import datetime
-from flask import Flask, render_template, request, redirect, url_for, session
+from flask import Flask, render_template, request, redirect, session
 import qrcode
 
 app = Flask(__name__)
@@ -147,64 +147,33 @@ init_db()
 
 def generate_qr(ticket_code):
     qr_path = os.path.join(QR_DIR, f"{ticket_code}.png")
-    img = qrcode.make(ticket_code)
+    target_url = f"https://smartqueue-gigk.onrender.com/?ticket_code={ticket_code}"
+    img = qrcode.make(target_url)
     img.save(qr_path)
     return f"/static/qrcodes/{ticket_code}.png"
 
 
+def get_departments_list(cursor):
+    cursor.execute(
+        """
+        SELECT id, code, name, avg_service_minutes,
+               avg_service_minutes AS avg_wait_minutes
+        FROM departments
+        ORDER BY id ASC
+        """
+    )
+    return cursor.fetchall()
+
+
 # -------------------- PATIENT PORTAL & BOOKING --------------------
-@app.route("/", methods=["GET"])
+@app.route("/", methods=["GET", "POST"])
+@app.route("/book", methods=["GET", "POST"])
 def index():
     lookup_code = request.args.get("ticket_code", "").strip().upper()
     conn = get_db()
     cursor = conn.cursor()
 
-    cursor.execute("SELECT * FROM departments ORDER BY id ASC")
-    departments = cursor.fetchall()
-
-    cursor.execute(
-        """
-        SELECT qt.*, d.code AS dept_code, d.name AS dept_name
-        FROM queue_tickets qt
-        JOIN departments d ON qt.department_id = d.id
-        WHERE LOWER(qt.status) IN ('waiting', 'serving')
-        ORDER BY qt.id ASC
-        """
-    )
-    live_tickets = cursor.fetchall()
-
-    lookup_ticket = None
-    if lookup_code:
-        cursor.execute(
-            """
-            SELECT qt.*, d.code AS dept_code, d.name AS dept_name
-            FROM queue_tickets qt
-            JOIN departments d ON qt.department_id = d.id
-            WHERE UPPER(qt.ticket_code) = %s
-            """,
-            (lookup_code,),
-        )
-        lookup_ticket = cursor.fetchone()
-
-    cursor.close()
-    conn.close()
-
-    return render_template(
-        "index.html",
-        departments=departments,
-        live_tickets=live_tickets,
-        lookup_ticket=lookup_ticket,
-        lookup_code=lookup_code,
-    )
-
-
-@app.route("/book", methods=["GET", "POST"])
-def book_ticket():
-    conn = get_db()
-    cursor = conn.cursor()
-
-    cursor.execute("SELECT * FROM departments ORDER BY id ASC")
-    departments = cursor.fetchall()
+    departments = get_departments_list(cursor)
 
     generated_ticket = None
     qr_url = None
@@ -214,7 +183,10 @@ def book_ticket():
     if request.method == "POST":
         patient_name = request.form.get("patient_name", "").strip()
         phone = request.form.get("phone", "").strip()
-        dept_id = request.form.get("department_id", type=int) or request.form.get("dept_id", type=int)
+        dept_id = (
+            request.form.get("department_id", type=int)
+            or request.form.get("dept_id", type=int)
+        )
         visit_type = request.form.get("visit_type", "walk_in").strip()
         appointment_time = request.form.get("appointment_time", "").strip()
 
@@ -277,10 +249,24 @@ def book_ticket():
         SELECT qt.*, d.code AS dept_code, d.name AS dept_name
         FROM queue_tickets qt
         JOIN departments d ON qt.department_id = d.id
-        ORDER BY qt.id DESC LIMIT 20
+        WHERE LOWER(qt.status) IN ('waiting', 'serving')
+        ORDER BY qt.id ASC
         """
     )
-    recent_tickets = cursor.fetchall()
+    live_tickets = cursor.fetchall()
+
+    lookup_ticket = None
+    if lookup_code:
+        cursor.execute(
+            """
+            SELECT qt.*, d.code AS dept_code, d.name AS dept_name
+            FROM queue_tickets qt
+            JOIN departments d ON qt.department_id = d.id
+            WHERE UPPER(qt.ticket_code) = %s
+            """,
+            (lookup_code,),
+        )
+        lookup_ticket = cursor.fetchone()
 
     cursor.close()
     conn.close()
@@ -288,9 +274,14 @@ def book_ticket():
     return render_template(
         "index.html",
         departments=departments,
-        live_tickets=recent_tickets,
+        live_tickets=live_tickets,
+        tickets=live_tickets,
+        lookup_ticket=lookup_ticket,
+        lookup_code=lookup_code,
         generated_ticket=generated_ticket,
+        ticket=generated_ticket,
         qr_url=qr_url,
+        qr_code=qr_url,
         people_ahead=people_ahead,
         est_wait=est_wait,
     )
@@ -302,8 +293,7 @@ def tv_display():
     conn = get_db()
     cursor = conn.cursor()
 
-    cursor.execute("SELECT * FROM departments ORDER BY id ASC")
-    departments = cursor.fetchall()
+    departments = get_departments_list(cursor)
 
     board = []
     for d in departments:
@@ -387,8 +377,7 @@ def staff_dashboard():
     conn = get_db()
     cursor = conn.cursor()
 
-    cursor.execute("SELECT * FROM departments ORDER BY id ASC")
-    departments = cursor.fetchall()
+    departments = get_departments_list(cursor)
 
     selected_dept_id = (
         request.args.get("dept_id", type=int)
@@ -515,8 +504,7 @@ def admin_dashboard():
             )
             conn.commit()
 
-    cursor.execute("SELECT * FROM departments ORDER BY id ASC")
-    departments = cursor.fetchall()
+    departments = get_departments_list(cursor)
 
     cursor.execute("SELECT COUNT(*) AS total FROM queue_tickets")
     total_tickets = cursor.fetchone()["total"]

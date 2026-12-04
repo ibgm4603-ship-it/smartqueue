@@ -1,6 +1,5 @@
 import os
 import sqlite3
-from datetime import datetime
 from flask import Flask, render_template, request, redirect, session
 import qrcode
 
@@ -76,7 +75,7 @@ def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             code TEXT NOT NULL UNIQUE,
             name TEXT NOT NULL,
-            avg_service_minutes INTEGER DEFAULT 10
+            avg_service_mins INTEGER DEFAULT 10
         )
         """
     )
@@ -99,9 +98,10 @@ def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             ticket_code TEXT NOT NULL UNIQUE,
             patient_name TEXT NOT NULL,
-            phone TEXT,
+            phone_number TEXT,
             department_id INTEGER NOT NULL,
             visit_type TEXT DEFAULT 'walk_in',
+            appointment_date TEXT,
             appointment_time TEXT,
             status TEXT DEFAULT 'waiting',
             created_at TEXT DEFAULT CURRENT_TIMESTAMP,
@@ -118,7 +118,7 @@ def init_db():
     for code, name, avg_min in default_depts:
         cursor.execute(
             """
-            INSERT OR IGNORE INTO departments (code, name, avg_service_minutes)
+            INSERT OR IGNORE INTO departments (code, name, avg_service_mins)
             VALUES (%s, %s, %s)
             """,
             (code, name, avg_min),
@@ -146,18 +146,18 @@ init_db()
 
 
 def generate_qr(ticket_code):
-    qr_path = os.path.join(QR_DIR, f"{ticket_code}.png")
-    target_url = f"https://smartqueue-gigk.onrender.com/?ticket_code={ticket_code}"
+    qr_filename = f"{ticket_code}.png"
+    qr_path = os.path.join(QR_DIR, qr_filename)
+    target_url = f"https://smartqueue-gigk.onrender.com/?lookup_code={ticket_code}"
     img = qrcode.make(target_url)
     img.save(qr_path)
-    return f"/static/qrcodes/{ticket_code}.png"
+    return qr_filename
 
 
 def get_departments_list(cursor):
     cursor.execute(
         """
-        SELECT id, code, name, avg_service_minutes,
-               avg_service_minutes AS avg_wait_minutes
+        SELECT id, code, name, avg_service_mins
         FROM departments
         ORDER BY id ASC
         """
@@ -165,97 +165,52 @@ def get_departments_list(cursor):
     return cursor.fetchall()
 
 
+def build_ticket_details(cursor, ticket_row):
+    dept_id = ticket_row["department_id"]
+    cursor.execute(
+        """
+        SELECT COUNT(*) AS ahead
+        FROM queue_tickets
+        WHERE department_id = %s AND LOWER(status) = 'waiting' AND id < %s
+        """,
+        (dept_id, ticket_row["id"]),
+    )
+    ahead = cursor.fetchone()["ahead"]
+
+    cursor.execute(
+        "SELECT avg_service_mins FROM departments WHERE id = %s",
+        (dept_id,),
+    )
+    dept_row = cursor.fetchone()
+    avg_mins = (dept_row["avg_service_mins"] if dept_row and dept_row["avg_service_mins"] else 10)
+
+    item = dict(ticket_row)
+    item["people_ahead"] = ahead
+    item["est_wait"] = ahead * avg_mins
+    item["qr_filename"] = f"{item['ticket_code']}.png"
+    return item
+
+
 # -------------------- PATIENT PORTAL & BOOKING --------------------
-@app.route("/", methods=["GET", "POST"])
-@app.route("/book", methods=["GET", "POST"])
+@app.route("/", methods=["GET"])
 def index():
-    lookup_code = request.args.get("ticket_code", "").strip().upper()
+    lookup_code = request.args.get("lookup_code", "").strip().upper()
     conn = get_db()
     cursor = conn.cursor()
 
     departments = get_departments_list(cursor)
-
-    generated_ticket = None
-    qr_url = None
-    people_ahead = 0
-    est_wait = 0
-
-    if request.method == "POST":
-        patient_name = request.form.get("patient_name", "").strip()
-        phone = request.form.get("phone", "").strip()
-        dept_id = (
-            request.form.get("department_id", type=int)
-            or request.form.get("dept_id", type=int)
-        )
-        visit_type = request.form.get("visit_type", "walk_in").strip()
-        appointment_time = request.form.get("appointment_time", "").strip()
-
-        if not dept_id and departments:
-            dept_id = departments[0]["id"]
-
-        cursor.execute("SELECT * FROM departments WHERE id = %s", (dept_id,))
-        dept = cursor.fetchone()
-
-        if patient_name and dept:
-            cursor.execute(
-                "SELECT COUNT(*) AS cnt FROM queue_tickets WHERE department_id = %s",
-                (dept_id,),
-            )
-            seq = cursor.fetchone()["cnt"] + 101
-            ticket_code = f"{dept['code']}-{seq}"
-
-            cursor.execute(
-                """
-                SELECT COUNT(*) AS ahead
-                FROM queue_tickets
-                WHERE department_id = %s AND LOWER(status) = 'waiting'
-                """,
-                (dept_id,),
-            )
-            people_ahead = cursor.fetchone()["ahead"]
-            est_wait = people_ahead * (dept["avg_service_minutes"] or 10)
-
-            cursor.execute(
-                """
-                INSERT INTO queue_tickets
-                (ticket_code, patient_name, phone, department_id, visit_type, appointment_time, status)
-                VALUES (%s, %s, %s, %s, %s, %s, 'waiting')
-                """,
-                (
-                    ticket_code,
-                    patient_name,
-                    phone,
-                    dept_id,
-                    visit_type,
-                    appointment_time or datetime.now().strftime("%Y-%m-%d %H:%M"),
-                ),
-            )
-            conn.commit()
-
-            cursor.execute(
-                """
-                SELECT qt.*, d.code AS dept_code, d.name AS dept_name
-                FROM queue_tickets qt
-                JOIN departments d ON qt.department_id = d.id
-                WHERE qt.ticket_code = %s
-                """,
-                (ticket_code,),
-            )
-            generated_ticket = cursor.fetchone()
-            qr_url = generate_qr(ticket_code)
 
     cursor.execute(
         """
         SELECT qt.*, d.code AS dept_code, d.name AS dept_name
         FROM queue_tickets qt
         JOIN departments d ON qt.department_id = d.id
-        WHERE LOWER(qt.status) IN ('waiting', 'serving')
-        ORDER BY qt.id ASC
+        ORDER BY qt.id DESC
         """
     )
-    live_tickets = cursor.fetchall()
+    tickets = cursor.fetchall()
 
-    lookup_ticket = None
+    found_ticket = None
     if lookup_code:
         cursor.execute(
             """
@@ -266,7 +221,9 @@ def index():
             """,
             (lookup_code,),
         )
-        lookup_ticket = cursor.fetchone()
+        row = cursor.fetchone()
+        if row:
+            found_ticket = build_ticket_details(cursor, row)
 
     cursor.close()
     conn.close()
@@ -274,16 +231,93 @@ def index():
     return render_template(
         "index.html",
         departments=departments,
-        live_tickets=live_tickets,
-        tickets=live_tickets,
-        lookup_ticket=lookup_ticket,
+        tickets=tickets,
         lookup_code=lookup_code,
-        generated_ticket=generated_ticket,
-        ticket=generated_ticket,
-        qr_url=qr_url,
-        qr_code=qr_url,
-        people_ahead=people_ahead,
-        est_wait=est_wait,
+        found_ticket=found_ticket,
+    )
+
+
+@app.route("/book", methods=["POST"])
+def book_ticket():
+    patient_name = request.form.get("patient_name", "").strip()
+    phone_number = request.form.get("phone_number", "").strip()
+    dept_id = request.form.get("department_id", type=int)
+    visit_type = request.form.get("visit_type", "walk_in").strip()
+    appointment_date = request.form.get("appointment_date", "").strip()
+    appointment_time = request.form.get("appointment_time", "").strip()
+
+    conn = get_db()
+    cursor = conn.cursor()
+
+    departments = get_departments_list(cursor)
+    if not dept_id and departments:
+        dept_id = departments[0]["id"]
+
+    cursor.execute("SELECT * FROM departments WHERE id = %s", (dept_id,))
+    dept = cursor.fetchone()
+
+    created = None
+    if patient_name and dept:
+        cursor.execute(
+            "SELECT COUNT(*) AS cnt FROM queue_tickets WHERE department_id = %s",
+            (dept_id,),
+        )
+        seq = cursor.fetchone()["cnt"] + 101
+        ticket_code = f"{dept['code']}-{seq}"
+
+        cursor.execute(
+            """
+            INSERT INTO queue_tickets
+            (ticket_code, patient_name, phone_number, department_id, visit_type, appointment_date, appointment_time, status)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, 'waiting')
+            """,
+            (
+                ticket_code,
+                patient_name,
+                phone_number,
+                dept_id,
+                visit_type,
+                appointment_date,
+                appointment_time,
+            ),
+        )
+        conn.commit()
+
+        generate_qr(ticket_code)
+
+        cursor.execute(
+            """
+            SELECT qt.*, d.code AS dept_code, d.name AS dept_name
+            FROM queue_tickets qt
+            JOIN departments d ON qt.department_id = d.id
+            WHERE qt.ticket_code = %s
+            """,
+            (ticket_code,),
+        )
+        row = cursor.fetchone()
+        if row:
+            created = build_ticket_details(cursor, row)
+
+    cursor.execute(
+        """
+        SELECT qt.*, d.code AS dept_code, d.name AS dept_name
+        FROM queue_tickets qt
+        JOIN departments d ON qt.department_id = d.id
+        ORDER BY qt.id DESC
+        """
+    )
+    tickets = cursor.fetchall()
+
+    cursor.close()
+    conn.close()
+
+    return render_template(
+        "index.html",
+        departments=departments,
+        tickets=tickets,
+        created=created,
+        lookup_code="",
+        found_ticket=None,
     )
 
 
@@ -493,11 +527,11 @@ def admin_dashboard():
     if request.method == "POST":
         code = request.form.get("code", "").strip().upper()
         name = request.form.get("name", "").strip()
-        avg_min = request.form.get("avg_service_minutes", type=int) or 10
+        avg_min = request.form.get("avg_service_mins", type=int) or 10
         if code and name:
             cursor.execute(
                 """
-                INSERT OR IGNORE INTO departments (code, name, avg_service_minutes)
+                INSERT OR IGNORE INTO departments (code, name, avg_service_mins)
                 VALUES (%s, %s, %s)
                 """,
                 (code, name, avg_min),

@@ -182,7 +182,7 @@ def build_ticket_details(cursor, ticket_row):
         (dept_id,),
     )
     dept_row = cursor.fetchone()
-    avg_mins = (dept_row["avg_service_mins"] if dept_row and dept_row["avg_service_mins"] else 10)
+    avg_mins = dept_row["avg_service_mins"] if dept_row and dept_row["avg_service_mins"] else 10
 
     item = dict(ticket_row)
     item["people_ahead"] = ahead
@@ -414,11 +414,60 @@ def staff_dashboard():
     departments = get_departments_list(cursor)
 
     selected_dept_id = (
-        request.args.get("dept_id", type=int)
+        request.form.get("dept_id", type=int)
+        or request.form.get("department_id", type=int)
+        or request.args.get("dept_id", type=int)
         or request.args.get("department_id", type=int)
     )
     if not selected_dept_id and departments:
         selected_dept_id = departments[0]["id"]
+
+    if request.method == "POST":
+        action = request.form.get("action", "").strip().lower()
+        ticket_id = request.form.get("ticket_id", type=int)
+        post_dept_id = (
+            request.form.get("dept_id", type=int)
+            or request.form.get("department_id", type=int)
+            or selected_dept_id
+        )
+
+        if "complete" in action and ticket_id:
+            cursor.execute(
+                "UPDATE queue_tickets SET status = 'completed' WHERE id = %s",
+                (ticket_id,),
+            )
+            conn.commit()
+            cursor.close()
+            conn.close()
+            return redirect(f"/staff?dept_id={post_dept_id}")
+
+        if "next" in action or "call" in action:
+            cursor.execute(
+                """
+                UPDATE queue_tickets
+                SET status = 'completed'
+                WHERE department_id = %s AND LOWER(status) = 'serving'
+                """,
+                (post_dept_id,),
+            )
+            cursor.execute(
+                """
+                SELECT id FROM queue_tickets
+                WHERE department_id = %s AND LOWER(status) = 'waiting'
+                ORDER BY id ASC LIMIT 1
+                """,
+                (post_dept_id,),
+            )
+            next_ticket = cursor.fetchone()
+            if next_ticket:
+                cursor.execute(
+                    "UPDATE queue_tickets SET status = 'serving' WHERE id = %s",
+                    (next_ticket["id"],),
+                )
+            conn.commit()
+            cursor.close()
+            conn.close()
+            return redirect(f"/staff?dept_id={post_dept_id}")
 
     cursor.execute(
         """
@@ -453,7 +502,8 @@ def staff_dashboard():
     )
 
 
-@app.route("/staff/call-next/<int:dept_id>", methods=["POST"])
+@app.route("/staff/call-next/<int:dept_id>", methods=["GET", "POST"])
+@app.route("/staff/call_next/<int:dept_id>", methods=["GET", "POST"])
 def staff_call_next(dept_id):
     if "user_id" not in session:
         return redirect("/login")
@@ -490,7 +540,8 @@ def staff_call_next(dept_id):
     return redirect(f"/staff?dept_id={dept_id}")
 
 
-@app.route("/staff/complete/<int:ticket_id>", methods=["POST"])
+@app.route("/staff/complete/<int:ticket_id>", methods=["GET", "POST"])
+@app.route("/staff/complete-ticket/<int:ticket_id>", methods=["GET", "POST"])
 def staff_complete_ticket(ticket_id):
     if "user_id" not in session:
         return redirect("/login")

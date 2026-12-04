@@ -75,10 +75,16 @@ def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             code TEXT NOT NULL UNIQUE,
             name TEXT NOT NULL,
-            avg_service_mins INTEGER DEFAULT 10
+            avg_service_mins INTEGER DEFAULT 10,
+            is_open INTEGER DEFAULT 1
         )
         """
     )
+
+    cursor.execute("PRAGMA table_info(departments)")
+    existing_cols = [col["name"] for col in cursor.fetchall()]
+    if "is_open" not in existing_cols:
+        cursor.execute("ALTER TABLE departments ADD COLUMN is_open INTEGER DEFAULT 1")
 
     cursor.execute(
         """
@@ -111,17 +117,17 @@ def init_db():
     )
 
     default_depts = [
-        ("OPD", "General OPD", 10),
-        ("LAB", "Laboratory", 15),
-        ("PHR", "Pharmacy", 8),
+        ("OPD", "General OPD", 10, 1),
+        ("LAB", "Laboratory", 15, 1),
+        ("PHR", "Pharmacy", 8, 1),
     ]
-    for code, name, avg_min in default_depts:
+    for code, name, avg_min, is_open in default_depts:
         cursor.execute(
             """
-            INSERT OR IGNORE INTO departments (code, name, avg_service_mins)
-            VALUES (%s, %s, %s)
+            INSERT OR IGNORE INTO departments (code, name, avg_service_mins, is_open)
+            VALUES (%s, %s, %s, %s)
             """,
-            (code, name, avg_min),
+            (code, name, avg_min, is_open),
         )
 
     default_users = [
@@ -157,7 +163,7 @@ def generate_qr(ticket_code):
 def get_departments_list(cursor):
     cursor.execute(
         """
-        SELECT id, code, name, avg_service_mins
+        SELECT id, code, name, avg_service_mins, COALESCE(is_open, 1) AS is_open
         FROM departments
         ORDER BY id ASC
         """
@@ -582,8 +588,8 @@ def admin_dashboard():
         if code and name:
             cursor.execute(
                 """
-                INSERT OR IGNORE INTO departments (code, name, avg_service_mins)
-                VALUES (%s, %s, %s)
+                INSERT OR IGNORE INTO departments (code, name, avg_service_mins, is_open)
+                VALUES (%s, %s, %s, 1)
                 """,
                 (code, name, avg_min),
             )
@@ -591,29 +597,84 @@ def admin_dashboard():
 
     departments = get_departments_list(cursor)
 
-    cursor.execute("SELECT COUNT(*) AS total FROM queue_tickets")
-    total_tickets = cursor.fetchone()["total"]
+    cursor.execute("SELECT COUNT(*) AS cnt FROM queue_tickets")
+    total_cnt = cursor.fetchone()["cnt"]
 
     cursor.execute("SELECT COUNT(*) AS cnt FROM queue_tickets WHERE LOWER(status) = 'waiting'")
-    waiting_count = cursor.fetchone()["cnt"]
+    waiting_cnt = cursor.fetchone()["cnt"]
 
     cursor.execute("SELECT COUNT(*) AS cnt FROM queue_tickets WHERE LOWER(status) = 'serving'")
-    serving_count = cursor.fetchone()["cnt"]
+    serving_cnt = cursor.fetchone()["cnt"]
 
     cursor.execute("SELECT COUNT(*) AS cnt FROM queue_tickets WHERE LOWER(status) = 'completed'")
-    completed_count = cursor.fetchone()["cnt"]
+    completed_cnt = cursor.fetchone()["cnt"]
 
     cursor.close()
     conn.close()
 
+    stats = {
+        "total": total_cnt,
+        "waiting": waiting_cnt,
+        "serving": serving_cnt,
+        "completed": completed_cnt,
+    }
+
     return render_template(
         "admin.html",
         departments=departments,
-        total_tickets=total_tickets,
-        waiting_count=waiting_count,
-        serving_count=serving_count,
-        completed_count=completed_count,
+        stats=stats,
     )
+
+
+@app.route("/admin/add-dept", methods=["POST"])
+def admin_add_dept():
+    if "user_id" not in session:
+        return redirect("/login")
+
+    code = request.form.get("code", "").strip().upper()
+    name = request.form.get("name", "").strip()
+    avg_min = request.form.get("avg_service_mins", type=int) or 10
+
+    if code and name:
+        conn = get_db()
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            INSERT OR IGNORE INTO departments (code, name, avg_service_mins, is_open)
+            VALUES (%s, %s, %s, 1)
+            """,
+            (code, name, avg_min),
+        )
+        conn.commit()
+        cursor.close()
+        conn.close()
+
+    return redirect("/admin")
+
+
+@app.route("/admin/update-dept/<int:dept_id>", methods=["POST"])
+def admin_update_dept(dept_id):
+    if "user_id" not in session:
+        return redirect("/login")
+
+    avg_min = request.form.get("avg_service_mins", type=int) or 10
+    is_open = 1 if str(request.form.get("is_open", "1")) == "1" else 0
+
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        UPDATE departments
+        SET avg_service_mins = %s, is_open = %s
+        WHERE id = %s
+        """,
+        (avg_min, is_open, dept_id),
+    )
+    conn.commit()
+    cursor.close()
+    conn.close()
+
+    return redirect("/admin")
 
 
 if __name__ == "__main__":
